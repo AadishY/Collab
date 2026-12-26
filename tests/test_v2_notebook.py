@@ -73,7 +73,8 @@ class NotebookTests(unittest.TestCase):
     def test_default_strengths_and_overrides(self):
         u = self.utils
         expected = {u.DMD2_2STEP_LORA_FILE: 1.0, u.DETAIL_ENHANCER_LORA_FILE: 1.0,
-                    u.LIGHTNING_LORA_FILE: 0.7, u.ANYTHING2REAL_LORA_FILE: 0.8,
+                    u.LIGHTNING_V2_RL_LORA_FILE: 1.0, u.PRUNA_V02_6STEP_LORA_FILE: 1.0,
+                    u.OFFICIAL_TURBO_8STEP_LORA_FILE: 1.0, u.ANYTHING2REAL_LORA_FILE: 0.8,
                     u.CIVIT_ANYTHING2REAL_LORA_FILE: 0.8, u.RESTORE_LORA_FILE: 0.7,
                     u.CONSISTENCY_LORA_FILE: 0.8, u.EXPOSURE_LORA_FILE: 0.8, u.BFS_HEAD_LORA_FILE: 1.0}
         for name, value in expected.items():
@@ -171,7 +172,9 @@ class NotebookTests(unittest.TestCase):
         wf = {}
         model, clip = u.build_lora_chain(wf, active, ['unet', 0], ['clip', 0], check_disk=False)
         self.assertEqual(model, ['lora_loader_4', 0])
-        self.assertEqual(clip, ['lora_loader_4', 1])
+        self.assertEqual(clip, ['clip', 0])
+        for i in range(1, 5):
+            self.assertEqual(wf[f'lora_loader_{i}']['class_type'], 'LoraLoaderModelOnly')
         for i in range(2, 5):
             self.assertEqual(wf[f'lora_loader_{i}']['inputs']['model'], [f'lora_loader_{i-1}', 0])
         with self.assertRaisesRegex(ValueError, 'more than once'):
@@ -198,9 +201,12 @@ class NotebookTests(unittest.TestCase):
             src = source(cell)
             for slot in ('primary', 'secondary', 'tertiary', 'quaternary'):
                 row = next(line for line in src.splitlines() if line.startswith(slot + '_lora = '))
+                options = json.loads(row.split('# @param ', 1)[1])
+                resolved = {u.resolve_lora_selection(opt) for opt in options if opt not in ('None', 'Custom (Enter filename below)')}
                 for name in (u.CIVIT_ANYTHING2REAL_LORA_FILE, u.DETAIL_ENHANCER_LORA_FILE, u.DMD2_2STEP_LORA_FILE,
                              u.RESTORE_LORA_FILE, u.EXPOSURE_LORA_FILE, u.CONSISTENCY_LORA_FILE):
-                    self.assertIn(name, row)
+                    self.assertIn(name, resolved)
+                self.assertIn('Turbo: DMD2 V1.5 (2-Step)', options)
             self.assertIn('add_lora_triggers(', src)
         cell2 = next(source(c) for c in self.nb['cells'] if source(c).startswith('# @title 2.'))
         self.assertIn('DMD2_2STEP_LORA_FILE', cell2)
@@ -240,8 +246,9 @@ class NotebookTests(unittest.TestCase):
         }
         model, clip = u.build_lora_chain(wf, active, ['unet_loader', 0], ['clip_loader', 0], check_disk=False)
         wf['qwen_cache']['inputs']['model'] = model
+        self.assertEqual(wf['lora_loader_1']['class_type'], 'LoraLoaderModelOnly')
         self.assertEqual(wf['lora_loader_1']['inputs']['strength_model'], 1.0)
-        self.assertEqual(wf['lora_loader_1']['inputs']['strength_clip'], 0.0)
+        self.assertNotIn('strength_clip', wf['lora_loader_1']['inputs'])
         u.apply_acceleration_to_workflow(wf, active, steps=steps, cfg=cfg, sampler_name=sampler)
         self.assertNotIn('qwen_cache', wf)
         self.assertEqual(wf['text_encode_edit']['inputs']['negative_prompt'], '')
@@ -303,7 +310,7 @@ class NotebookTests(unittest.TestCase):
         # Selecting Detail Enhancer as primary LoRA in Cell 5 replaces the untouched Anything2Real default prompt
         cell = next(source(c) for c in self.nb['cells'] if source(c).startswith('# @title 5.'))
         cell = cell.replace(
-            'primary_lora = "Qwen2.1_Anything2RealCharacters.safetensors" # @param',
+            'primary_lora = "Anything2Real (HF)" # @param',
             f'primary_lora = "{u.DETAIL_ENHANCER_LORA_FILE}" # @param',
         )
         cell = cell.replace(
@@ -332,9 +339,10 @@ class NotebookTests(unittest.TestCase):
         self.assertEqual(wf['text_encode_edit']['inputs']['prompt'], expected_prompt)
         self.assertEqual(wf['lora_loader_1']['inputs']['lora_name'], u.DETAIL_ENHANCER_LORA_FILE)
         self.assertEqual(wf['lora_loader_1']['inputs']['strength_model'], 1.0)
+        self.assertEqual(wf['lora_loader_2']['class_type'], 'LoraLoaderModelOnly')
         self.assertEqual(wf['lora_loader_2']['inputs']['lora_name'], u.DMD2_2STEP_LORA_FILE)
         self.assertEqual(wf['lora_loader_2']['inputs']['strength_model'], 1.0)
-        self.assertEqual(wf['lora_loader_2']['inputs']['strength_clip'], 0.0)
+        self.assertNotIn('strength_clip', wf['lora_loader_2']['inputs'])
         self.assertEqual(wf['turbo_sigmas']['inputs']['nodes'], '1.0, 0.5')
         self.assertEqual(wf['turbo_sigmas']['inputs']['base_shift'], 0.0)
         self.assertEqual(wf['turbo_sigmas']['inputs']['max_shift'], 0.0)
@@ -441,14 +449,116 @@ class NotebookTests(unittest.TestCase):
         self.assertEqual(workflow['ksampler']['class_type'], 'SamplerCustomAdvanced')
         self.assertNotIn('qwen_cache', workflow)
 
-    def test_viggle_alias_and_manual_step_count(self):
+    def test_removed_redundant_turbos_are_gone_from_registry_and_dropdowns(self):
         u = self.utils
-        self.assertNotIn(u.VIGGLE_TURBO_LORA_R256, u.PRESET_LORA_REGISTRY[u.VIGGLE_TURBO_LORA_R128]['aliases'])
-        self.assertEqual(u.PRESET_LORA_REGISTRY[u.VIGGLE_TURBO_LORA_R256]['file'], u.VIGGLE_TURBO_LORA_R256)
-        active = [{'name': u.VIGGLE_TURBO_UNET_FILE, 'strength_model': 1}]
-        steps, cfg, _, info = u.optimize_sampling_for_active_loras(active, 20, 1.1, 'euler', auto_optimize=False)
-        self.assertEqual(steps, len(info['sigmas_nodes'].split(',')))
-        self.assertEqual(cfg, 1.0)
+        for removed in (u.LIGHTNING_LORA_FILE, u.VIGGLE_TURBO_UNET_FILE, u.VIGGLE_TURBO_LORA_R128, u.VIGGLE_TURBO_LORA_R256):
+            self.assertNotIn(removed, u.PRESET_LORA_REGISTRY)
+        c2 = next(source(c) for c in self.nb['cells'] if source(c).startswith('# @title 2.'))
+        self.assertNotIn('download_viggle_turbo_6step', c2)
+        for cell in [c for c in self.nb['cells'] if source(c).startswith(('# @title 5.', '# @title 6.', '# @title 6B.'))]:
+            src = source(cell)
+            for slot in ('primary', 'secondary', 'tertiary', 'quaternary'):
+                row = next(line for line in src.splitlines() if line.startswith(slot + '_lora = '))
+                self.assertNotIn('Lightning v1 Legacy', row)
+                self.assertNotIn('Viggle', row)
+
+    def test_omni_v02_lora_and_kohya_key_normalization(self):
+        import struct
+        u = self.utils
+        reg = u.PRESET_LORA_REGISTRY[u.OMNI_V02_LORA_FILE]
+        self.assertEqual(
+            reg['url'],
+            'https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-LoRA-v0.1/resolve/main/omni_v0.2/chatrlabs-omni-lora-v0.2-bf16.safetensors',
+        )
+        self.assertEqual(reg['default_strength'], 1.0)
+        self.assertTrue(reg['model_only'])
+        self.assertEqual(u.resolve_lora_selection('Omni v0.2 (Uncensored)'), u.OMNI_V02_LORA_FILE)
+
+        # Omni v0.2 stacks cleanly with Turbo + BFS Head Swap via LoraLoaderModelOnly
+        active = u.collect_active_loras([
+            ('BFS Head Swap V1.1', '', -1),
+            ('Omni v0.2 (Uncensored)', '', -1),
+            ('Turbo: Official Qwen-Image-2.1 (8-Step)', '', -1),
+        ])
+        wf = {}
+        m, c = u.build_lora_chain(wf, active, ['unet', 0], ['clip', 0], check_disk=False)
+        self.assertEqual(c, ['clip', 0])
+        self.assertEqual([wf[f'lora_loader_{i}']['class_type'] for i in (1, 2, 3)], ['LoraLoaderModelOnly'] * 3)
+        self.assertEqual(wf['lora_loader_2']['inputs']['lora_name'], u.OMNI_V02_LORA_FILE)
+        warnings = u.check_lora_compatibility_warnings(u.collect_active_loras([('Omni v0.2 (Uncensored)', '', -1)]), cfg=1.0)
+        self.assertTrue(any('Omni v0.2' in w for w in warnings))
+
+        # Test bit-exact, idempotent Kohya -> ComfyUI Qwen-Image-2.1 key conversion
+        raw_hdr = {
+            '__metadata__': {'ss_network_dim': '128'},
+            'lora_unet_transformer_blocks_0_attn_to_q.lora_down.weight': {'dtype': 'F32', 'shape': [1], 'data_offsets': [0, 4]},
+            'lora_unet_transformer_blocks_0_attn_to_out_0.alpha': {'dtype': 'F32', 'shape': [1], 'data_offsets': [4, 8]},
+            'lora_unet_transformer_blocks_31_img_mlp_gate_layer.lora_up.weight': {'dtype': 'F32', 'shape': [1], 'data_offsets': [8, 12]},
+            'lora_unet_transformer_blocks_31_img_mlp_proj.lora_down.weight': {'dtype': 'F32', 'shape': [1], 'data_offsets': [12, 16]},
+            'lora_unet_transformer_blocks_31_img_mlp_out.lora_up.weight': {'dtype': 'F32', 'shape': [1], 'data_offsets': [16, 20]},
+        }
+        payload = b'AAAABBBBCCCCDDDDEEEE'
+        hdr_bytes = json.dumps(raw_hdr).encode('utf-8')
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / u.OMNI_V02_LORA_FILE
+            p.write_bytes(struct.pack('<Q', len(hdr_bytes)) + hdr_bytes + payload)
+            self.assertTrue(u.normalize_kohya_qwen21_lora_keys(str(p)))
+            # Second call is a no-op (idempotent)
+            self.assertFalse(u.normalize_kohya_qwen21_lora_keys(str(p)))
+            self.assertTrue(u.verify_safetensors_file(str(p), 0.0)[0])
+            raw = p.read_bytes()
+            new_hlen = struct.unpack('<Q', raw[:8])[0]
+            self.assertEqual(new_hlen % 8, 0)
+            new_hdr = json.loads(raw[8:8 + new_hlen].decode('utf-8'))
+            self.assertEqual(raw[8 + new_hlen:], payload)
+            for expected_key in (
+                'transformer_blocks.0.attn.to_q.lora_down.weight',
+                'transformer_blocks.0.attn.to_out.0.alpha',
+                'transformer_blocks.31.img_mlp.gate_layer.lora_up.weight',
+                'transformer_blocks.31.img_mlp.proj.lora_down.weight',
+                'transformer_blocks.31.img_mlp.out.lora_up.weight',
+            ):
+                self.assertIn(expected_key, new_hdr)
+            self.assertEqual(new_hdr['__metadata__'], {'ss_network_dim': '128'})
+
+        # Present in Cell 2 (opt-in) and all 4 dropdowns in Cells 5, 6, 6B
+        c2 = next(source(c) for c in self.nb['cells'] if source(c).startswith('# @title 2.'))
+        self.assertIn('download_omni_v02 = False', c2)
+        self.assertIn('OMNI_V02_LORA_FILE', c2)
+        for cell in [c for c in self.nb['cells'] if source(c).startswith(('# @title 5.', '# @title 6.', '# @title 6B.'))]:
+            src = source(cell)
+            for slot in ('primary', 'secondary', 'tertiary', 'quaternary'):
+                row = next(line for line in src.splitlines() if line.startswith(slot + '_lora = '))
+                self.assertIn('Omni v0.2 (Uncensored)', row)
+
+    def test_preview_cap_and_cell6b_defaults_in_sync(self):
+        u = self.utils
+        import re
+        # Verify display_comparison_preview caps > 12 cards cleanly
+        rendered = []
+        with mock.patch.object(u, 'display', side_effect=lambda x: rendered.append(getattr(x, 'data', x))):
+            imgs = {f'img_{i}': Image.new('RGB', (16, 16)) for i in range(15)}
+            u.display_comparison_preview('Many', imgs)
+        self.assertIn('+3 more image(s)', rendered[0])
+
+        # Verify Cell 6B _defaults_6b matches Cell 6B form defaults verbatim and all 12 dropdowns are identical
+        c6b = next(source(c) for c in self.nb['cells'] if source(c).startswith('# @title 6B.'))
+        m = re.search(r'_defaults_6b = (\{.*?\n    \})', c6b, re.S)
+        defaults_6b = ast.literal_eval(m.group(1))
+        for node in ast.parse(c6b).body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                if node.targets[0].id in defaults_6b:
+                    self.assertEqual(ast.literal_eval(node.value), defaults_6b[node.targets[0].id], node.targets[0].id)
+        dropdowns = set()
+        for cell in [c for c in self.nb['cells'] if source(c).startswith(('# @title 5.', '# @title 6.', '# @title 6B.'))]:
+            src = source(cell)
+            for slot in ('primary', 'secondary', 'tertiary', 'quaternary'):
+                row = next(line for line in src.splitlines() if line.startswith(slot + '_lora = '))
+                opts = tuple(json.loads(row.split('# @param ', 1)[1]))
+                dropdowns.add(opts)
+                default_val = ast.literal_eval(row.split(' = ', 1)[1].split(' # @param')[0])
+                self.assertIn(default_val, opts)
+        self.assertEqual(len(dropdowns), 1)
 
     def test_sequential_batch_head_workflow_uses_four_loras(self):
         u = self.utils
@@ -606,6 +716,443 @@ class NotebookTests(unittest.TestCase):
             self.assertEqual(len(archives), 1)
             with zipfile.ZipFile(archives[0]) as archive:
                 self.assertEqual(sorted(archive.namelist()), ['result1.png', 'result3.png'])
+
+    def test_lightning_v2_rl_preset_fixed_sigmas_and_kv_cache(self):
+        u = self.utils
+        reg = u.PRESET_LORA_REGISTRY[u.LIGHTNING_V2_RL_LORA_FILE]
+        self.assertEqual(
+            reg['url'],
+            'https://huggingface.co/lightx2v/Qwen-Image-2.1-Lightning-v2-RL/resolve/main/qwen_image_21_lightning_v2_rl_4steps_lora_rank64.safetensors',
+        )
+        self.assertEqual(reg['steps'], 4)
+        self.assertEqual(reg['cfg'], 1.0)
+        self.assertEqual(reg['nodes'], '1.0, 0.95418, 0.89508, 0.704534')
+        self.assertFalse(reg['use_dynamic_shifting'])
+        self.assertTrue(reg['use_kv_cache'])
+
+        active = u.collect_active_loras([(u.LIGHTNING_V2_RL_LORA_FILE, '', -1)])
+        self.assertEqual(active[0]['strength_model'], 1.0)
+        steps, cfg, sampler, accel = u.optimize_sampling_for_active_loras(active, 20, 2.5, 'heun', auto_optimize=False)
+        self.assertEqual((steps, cfg, sampler), (4, 1.0, 'euler'))
+        self.assertEqual(accel['mode'], 'lightning_v2_rl_4step')
+        self.assertFalse(accel['bypass_kv_cache'])
+        self.assertFalse(accel['use_dynamic_shifting'])
+
+        wf = {
+            'unet_loader': {'inputs': {}, 'class_type': 'UNETLoader'},
+            'qwen_cache': {'inputs': {'device': 'auto', 'dtype': 'int8', 'model': ['unet_loader', 0]}, 'class_type': 'QwenImage21Cache'},
+            'text_encode_edit': {'inputs': {'images.image_1': ['load_input_image', 0], 'negative_prompt': 'bad'}, 'class_type': 'TextEncodeQwenImage21'},
+            'ksampler': {'inputs': {'seed': 55, 'steps': 4, 'positive': ['text_encode_edit', 0], 'latent_image': ['text_encode_edit', 2], 'model': ['qwen_cache', 0]}, 'class_type': 'KSampler'},
+        }
+        model, clip = u.build_lora_chain(wf, active, ['unet_loader', 0], ['clip_loader', 0], check_disk=False)
+        wf['qwen_cache']['inputs']['model'] = model
+        self.assertEqual(clip, ['clip_loader', 0])
+        self.assertEqual(wf['lora_loader_1']['class_type'], 'LoraLoaderModelOnly')
+        u.apply_acceleration_to_workflow(wf, active, steps=steps, cfg=cfg, sampler_name=sampler)
+        # v2-RL keeps KV cache enabled!
+        self.assertIn('qwen_cache', wf)
+        self.assertEqual(wf['basic_guider']['inputs']['model'], ['qwen_cache', 0])
+        self.assertEqual(wf['turbo_sigmas']['inputs']['nodes'], '1.0, 0.95418, 0.89508, 0.704534')
+        self.assertEqual(wf['turbo_sigmas']['inputs']['base_shift'], 0.0)
+        self.assertEqual(wf['turbo_sigmas']['inputs']['max_shift'], 0.0)
+        self.assertEqual(wf['turbo_sigmas']['inputs']['latent'], ['text_encode_edit', 2])
+        self.assertEqual(u.format_active_loras_badge(active), '1 Active (⚡ Lightning v2-RL 4-Step)')
+
+        for other in (u.LIGHTNING_LORA_FILE, u.DMD2_2STEP_LORA_FILE, u.VIGGLE_TURBO_UNET_FILE):
+            with self.assertRaisesRegex(ValueError, 'either Lightning or Viggle'):
+                u.collect_active_loras([(u.LIGHTNING_V2_RL_LORA_FILE, '', 1), (other, '', 1)])
+
+        cell2 = next(source(c) for c in self.nb['cells'] if source(c).startswith('# @title 2.'))
+        self.assertIn('LIGHTNING_V2_RL_LORA_FILE', cell2)
+        for cell in [c for c in self.nb['cells'] if source(c).startswith(('# @title 5.', '# @title 6.', '# @title 6B.'))]:
+            src = source(cell)
+            for slot in ('primary', 'secondary', 'tertiary', 'quaternary'):
+                row = next(line for line in src.splitlines() if line.startswith(slot + '_lora = '))
+                options = json.loads(row.split('# @param ', 1)[1])
+                resolved = {u.resolve_lora_selection(opt) for opt in options if opt not in ('None', 'Custom (Enter filename below)')}
+                self.assertIn(u.LIGHTNING_V2_RL_LORA_FILE, resolved)
+                self.assertIn('Turbo: LightX2V Lightning v2-RL (4-Step)', options)
+
+    def test_gpu_vae_precision_and_server_flags(self):
+        u = self.utils
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('QWEN_VAE_PRECISION', None)
+            with mock.patch.object(u, 'detect_gpu_info', return_value={'name': 'Tesla T4', 'major': 7, 'minor': 5, 'compute_cap': '7.5', 'vram_total_gb': 15.0}):
+                self.assertEqual(u.get_recommended_vae_flags(u.OFFICIAL_VAE_FILE), ['--fp32-vae'])
+                self.assertEqual(u.get_recommended_vae_flags(u.TEXTURE_FIX_VAE_FILE), ['--fp16-vae'])
+            with mock.patch.object(u, 'detect_gpu_info', return_value={'name': 'NVIDIA L4', 'major': 8, 'minor': 9, 'compute_cap': '8.9', 'vram_total_gb': 22.5}):
+                self.assertEqual(u.get_recommended_vae_flags(u.OFFICIAL_VAE_FILE), ['--bf16-vae'])
+                self.assertEqual(u.get_recommended_vae_flags(u.TEXTURE_FIX_VAE_FILE), ['--bf16-vae'])
+        with mock.patch.dict(os.environ, {'QWEN_VAE_PRECISION': 'fp16'}):
+            self.assertEqual(u.get_recommended_vae_flags(), ['--fp16-vae'])
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(u, 'get_engine_dir', return_value=tmp), \
+             mock.patch.object(u, 'ensure_custom_nodes_installed'), \
+             mock.patch.object(u, 'get_recommended_vae_flags', return_value=['--fp32-vae']), \
+             mock.patch.object(u.subprocess, 'Popen') as popen:
+            u.launch_inference_server()
+            cmd = popen.call_args.args[0]
+            self.assertIn('--fp32-vae', cmd)
+            self.assertNotIn('--fp16-vae', cmd)
+            self.assertNotIn('--fast', cmd)
+            self.assertIn('--disable-partner-nodes', cmd)
+            self.assertIn('--disable-auto-launch', cmd)
+            self.assertIn('--disable-product-tips', cmd)
+            if u._server_log_handle is not None:
+                u._server_log_handle.close()
+
+    def test_native_latent_and_int8_kv_cache_in_inference_cells(self):
+        for cell in [c for c in self.nb['cells'] if source(c).startswith(('# @title 5.', '# @title 6.'))]:
+            src = source(cell)
+            self.assertNotIn('"class_type": "EmptyLatentImage"', src)
+            self.assertIn('"dtype": "int8"', src)
+            expected_link = '["text_encode_edit", 2]' if source(cell).startswith('# @title 5.') else '["text_encode_head", 2]'
+            self.assertIn(f'"latent_image": {expected_link}', src)
+        self.assertNotIn('"class_type": "EmptyLatentImage"', source(self.nb['cells'][1]))
+        self.assertIn('"dtype": "int8"', source(self.nb['cells'][1]))
+
+    def test_detail_enhancer_custom_prompt_and_compat_warnings(self):
+        u = self.utils
+        active = u.collect_active_loras([(u.DETAIL_ENHANCER_LORA_FILE, '', -1)])
+        custom = u.add_lora_triggers('Sharpen the eyes and clothing carefully.', active, True)
+        self.assertTrue(custom.endswith('enhance this image'))
+        self.assertNotIn('Sharpen textures and surfaces', custom)
+        combo = u.collect_active_loras([(u.RESTORE_LORA_FILE, '', -1), (u.CONSISTENCY_LORA_FILE, '', -1)])
+        warnings = u.check_lora_compatibility_warnings(combo, negative_prompt='blurry', cfg=1.0)
+        self.assertTrue(any('Restore + Consistency' in w for w in warnings))
+        self.assertTrue(any('CFG=1.0' in w for w in warnings))
+        custom_wf = {}
+        custom_active = u.collect_active_loras([('Custom (Enter filename below)', 'unknown_user.safetensors', 0.9)])
+        m, c = u.build_lora_chain(custom_wf, custom_active, ['unet', 0], ['clip', 0], check_disk=False)
+        self.assertEqual(custom_wf['lora_loader_1']['class_type'], 'LoraLoader')
+        self.assertEqual(c, ['lora_loader_1', 1])
+
+    def test_oom_in_vaedecode_retries_tiled_at_full_resolution(self):
+        u = self.utils
+        img = Image.new('RGB', (128, 128))
+        wf = {
+            'load_input_image': {'inputs': {'image': 'x.png'}, 'class_type': 'LoadImage'},
+            'text_encode_edit': {'inputs': {}, 'class_type': 'TextEncodeQwenImage21'},
+            'ksampler': {'inputs': {'seed': 1, 'steps': 4, 'sampler_name': 'euler', 'scheduler': 'simple'}, 'class_type': 'KSampler'},
+            'vae_decode': {'inputs': {'samples': ['ksampler', 0], 'vae': ['vae_loader', 0]}, 'class_type': 'VAEDecode'},
+        }
+        calls = {'n': 0}
+        class WS:
+            def connect(self, *a, **kw): pass
+            def settimeout(self, *a, **kw): pass
+            def close(self): pass
+            def recv(self):
+                calls['n'] += 1
+                if calls['n'] == 1:
+                    return json.dumps({'type': 'execution_error', 'data': {'prompt_id': 'p1', 'node_type': 'VAEDecode', 'exception_type': 'OutOfMemoryError', 'exception_message': 'Allocation on device'}})
+                return json.dumps({'type': 'executing', 'data': {'prompt_id': 'p2', 'node': None}})
+        fake_ws = types.SimpleNamespace(WebSocket=WS, WebSocketTimeoutException=TimeoutError)
+        pids = iter([{'prompt_id': 'p1'}, {'prompt_id': 'p2'}])
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(u, 'websocket', fake_ws), \
+             mock.patch.object(u, 'display', return_value=types.SimpleNamespace(update=lambda *a, **kw: None)), \
+             mock.patch.object(u, 'ensure_server_alive'), \
+             mock.patch.object(u, 'purge_backend_memory'), \
+             mock.patch.object(u, 'queue_prompt', side_effect=lambda w: next(pids)), \
+             mock.patch.object(u, '_fetch_history_outputs', return_value=[img]), \
+             mock.patch.object(u, 'get_output_dir', return_value=tmp), \
+             mock.patch.object(u.time, 'sleep'):
+            out = u.execute_comfy_generation(wf, 'Test', 1024, 1024, 1, 'None')
+        self.assertEqual(len(out), 1)
+        self.assertEqual(wf['vae_decode']['class_type'], 'VAEDecodeTiled')
+        # Output kept full 1024x1024 resolution!
+        self.assertEqual(wf['load_input_image']['inputs']['image'], 'x.png')
+
+    def test_atomic_stream_download_and_opaque_alpha_strip(self):
+        u = self.utils
+        class FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def raise_for_status(self): pass
+            def iter_content(self, chunk_size): yield b'abc'; yield b'def'
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'model.safetensors'
+            with mock.patch.object(u.requests, 'get', return_value=FakeResp()):
+                u.stream_download('https://example.com/m', str(target))
+            self.assertEqual(target.read_bytes(), b'abcdef')
+            self.assertFalse((Path(tmp) / 'model.safetensors.part').exists())
+
+            class FailResp(FakeResp):
+                def iter_content(self, chunk_size):
+                    yield b'partial'
+                    raise ConnectionError('dropped')
+            target.write_bytes(b'good_existing')
+            with mock.patch.object(u.requests, 'get', return_value=FailResp()):
+                with self.assertRaises(ConnectionError):
+                    u.stream_download('https://example.com/m', str(target))
+            self.assertEqual(target.read_bytes(), b'good_existing')
+            self.assertFalse((Path(tmp) / 'model.safetensors.part').exists())
+
+            opaque = Image.new('RGBA', (16, 16), (10, 20, 30, 255))
+            transp = Image.new('RGBA', (16, 16), (10, 20, 30, 128))
+            with mock.patch.object(u, 'get_output_dir', return_value=tmp):
+                p1 = u._save_and_display_result([opaque], 'op', 1, 0.1)[0]
+                p2 = u._save_and_display_result([transp], 'tr', 2, 0.1)[0]
+            with Image.open(p1) as im1, Image.open(p2) as im2:
+                self.assertEqual(im1.mode, 'RGB')
+                self.assertEqual(im2.mode, 'RGBA')
+
+    def test_parallel_head_recovery_clears_queue_and_keeps_completed(self):
+        u = self.utils
+        img = Image.new('RGB', (100, 120))
+        saved = []
+        generated = []
+        def generate(wf, *args, **kwargs):
+            generated.append(wf)
+            return [img]
+        generate.last_saved_paths = ['retry.png']
+        class WS:
+            def __init__(self):
+                self.messages = iter([
+                    json.dumps({'type': 'executing', 'data': {'prompt_id': 'first', 'node': None}}),
+                    json.dumps({'type': 'execution_error', 'data': {'prompt_id': 'second', 'node_type': 'KSampler', 'exception_type': 'RuntimeError', 'exception_message': 'boom'}}),
+                ])
+            def connect(self, *args, **kwargs): pass
+            def settimeout(self, *args, **kwargs): pass
+            def close(self): pass
+            def recv(self): return next(self.messages)
+        fake_ws = types.SimpleNamespace(WebSocket=WS, WebSocketTimeoutException=TimeoutError)
+        ids = iter(['first', 'second'])
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(u, 'get_engine_dir', return_value=tmp), \
+             mock.patch.object(u, 'websocket', fake_ws), \
+             mock.patch.object(u, 'ensure_server_alive'), \
+             mock.patch.object(u, 'interrupt_and_clear_queue') as clear_q, \
+             mock.patch.object(u, 'purge_backend_memory') as purge, \
+             mock.patch.object(u, 'get_vram_stats', return_value={'vram_total_gb': 16, 'vram_free_gb': 12, 'device_name': 'mock'}), \
+             mock.patch.object(u, 'display'), \
+             mock.patch.object(u, 'render_dashboard'), \
+             mock.patch.object(u, 'queue_prompt', side_effect=lambda wf: {'prompt_id': next(ids)}), \
+             mock.patch.object(u, '_fetch_history_outputs', return_value=[img]), \
+             mock.patch.object(u, '_save_and_display_result', side_effect=lambda *a, **kw: saved.append('recovered') or ['recovered.png']), \
+             mock.patch.object(u, 'execute_comfy_generation', generate):
+            output = u.execute_batch_head_swap_6b(
+                target_items=[('one', img), ('two', img)], raw_pic2=img, final_prompt='head_swap:', negative_prompt='',
+                dimension_mode='Match Target Image (Picture 1)', scene_megapixels=1, lower_dimensions_for_speed=False,
+                speed_target_resolution='', aspect_ratio='1:1 (Square)', custom_width=1024, custom_height=1024,
+                steps=20, base_seed=123, cfg=1, sampler_name='euler', scheduler='simple', active_loras=[],
+                parallel_2_images=True, show_side_by_side_comparison=False, create_zip_bundle=False)
+        clear_q.assert_called_once()
+        # Non-OOM recovery must NOT force-unload the 16 GB models
+        self.assertIn(mock.call(unload_models=False), purge.call_args_list)
+        self.assertNotIn(mock.call(unload_models=True), purge.call_args_list)
+        self.assertEqual(len(output), 2)
+        self.assertEqual(saved, ['recovered'])
+        self.assertEqual(len(generated), 1)
+        # Transient pic1 PNGs cleaned up while head_pic2_ref.png stays protected
+        self.assertEqual(list((Path(tmp) / 'input').glob('head_batch_pic1_*.png')), [])
+
+    def test_cell2_continues_when_one_lora_download_fails(self):
+        u = self.utils
+        cell2 = next(source(c) for c in self.nb['cells'] if source(c).startswith('# @title 2.'))
+        calls = []
+        def fake_dl(url, output_dir, exact_filename, **kwargs):
+            calls.append(exact_filename)
+            if exact_filename == u.BFS_HEAD_LORA_FILE:
+                raise RuntimeError('quota exceeded')
+            return 'Hugging Face', 100.0
+        u.download_lora_multisource = fake_dl
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(u, 'get_models_dir', return_value=tmp), \
+             mock.patch.dict(sys.modules, {'qwen_studio_utils': u}):
+            ns = {}
+            exec(compile(cell2, 'cell2', 'exec'), ns)
+        self.assertIn(u.BFS_HEAD_LORA_FILE, calls)
+        self.assertIn(u.LIGHTNING_V2_RL_LORA_FILE, calls)
+        self.assertIn('FAILED', ns['results_rows'])
+        self.assertIn('DOWNLOADED', ns['results_rows'])
+
+    def test_cleanup_protects_refs_and_html_is_escaped(self):
+        u = self.utils
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(u, 'get_engine_dir', return_value=tmp):
+            inp = Path(tmp) / 'input'
+            inp.mkdir()
+            (inp / 'edit_input_image_123456.png').write_bytes(b'x')
+            (inp / 'head_pic2_ref.png').write_bytes(b'keep')
+            (inp / 'cell6_last_settings.json').write_bytes(b'{}')
+            u.cleanup_temp_inputs(['edit_input_image_123456.png', 'head_pic2_ref.png', 'cell6_last_settings.json'])
+            self.assertFalse((inp / 'edit_input_image_123456.png').exists())
+            self.assertTrue((inp / 'head_pic2_ref.png').exists())
+            self.assertTrue((inp / 'cell6_last_settings.json').exists())
+
+        rendered = []
+        fake_handle = types.SimpleNamespace(update=lambda x: rendered.append(x))
+        u.render_dashboard(fake_handle, '<script>alert(1)</script>', 's<b>', 'n<i>', 50, 1.0, 1, '1x1', 'None')
+        html_out = getattr(rendered[0], 'data', rendered[0])
+        self.assertNotIn('<script>', html_out)
+        self.assertIn('&lt;SCRIPT&gt;', html_out)
+
+    def test_qwen_turbo_nodes_dedups_viggle_when_viggle_file_exists(self):
+        u = self.utils
+        fake_torch = types.ModuleType('torch')
+        fake_torch.float32 = 'float32'
+        fake_torch.Tensor = list
+        fake_torch.tensor = lambda data, **kwargs: list(data)
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(u, 'get_engine_dir', return_value=tmp), \
+             mock.patch.object(u.urllib.request, 'urlopen', side_effect=OSError('offline')), \
+             mock.patch.dict(sys.modules, {'torch': fake_torch}):
+            cdir = Path(tmp) / 'custom_nodes'
+            cdir.mkdir(parents=True)
+            (cdir / 'viggle_turbo.py').write_text('NODE_CLASS_MAPPINGS = {}', encoding='utf-8')
+            u.ensure_custom_nodes_installed()
+            node_file = cdir / 'qwen_turbo_nodes.py'
+            mod = types.ModuleType('qwen_turbo_nodes')
+            mod.__file__ = str(node_file)
+            exec(compile(node_file.read_text(encoding='utf-8'), str(node_file), 'exec'), mod.__dict__)
+            self.assertIn('QwenTurboSigmas', mod.NODE_CLASS_MAPPINGS)
+            self.assertNotIn('ViggleTurboSigmas', mod.NODE_CLASS_MAPPINGS)
+
+    def test_cell6b_rejects_invalid_seed_before_loading_images(self):
+        u = self.utils
+        cell6b = next(source(c) for c in self.nb['cells'] if source(c).startswith('# @title 6B.')).replace('seed = -1 # @param', 'seed = -2 # @param')
+        u.load_or_reuse_reference_image = mock.Mock()
+        u.load_multiple_raw_images = mock.Mock()
+        u.load_cell6_config = lambda: {}
+        with mock.patch.dict(sys.modules, {'qwen_studio_utils': u}):
+            with self.assertRaisesRegex(ValueError, 'Seed must be'):
+                exec(compile(cell6b, 'cell6b_bad_seed', 'exec'), {})
+        u.load_or_reuse_reference_image.assert_not_called()
+        u.load_multiple_raw_images.assert_not_called()
+
+    def test_studio_model_config_texture_fix_vae_and_w4a8_te(self):
+        u = self.utils
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(u, 'get_engine_dir', return_value=tmp):
+            # Defaults when no config and no files on disk
+            self.assertEqual(u.get_active_vae_filename(), u.TEXTURE_FIX_VAE_FILE)
+            self.assertEqual(u.get_active_text_encoder_filename(), u.W4A8_TEXT_ENCODER_FILE)
+            # Falls back to official/INT8 if only those exist on disk
+            vae_dir = Path(tmp) / 'models' / 'vae'
+            te_dir = Path(tmp) / 'models' / 'text_encoders'
+            vae_dir.mkdir(parents=True)
+            te_dir.mkdir(parents=True)
+            (vae_dir / u.OFFICIAL_VAE_FILE).write_bytes(b'x')
+            (te_dir / u.INT8_TEXT_ENCODER_FILE).write_bytes(b'x')
+            self.assertEqual(u.get_active_vae_filename(), u.OFFICIAL_VAE_FILE)
+            self.assertEqual(u.get_active_text_encoder_filename(), u.INT8_TEXT_ENCODER_FILE)
+            # Explicit saved config takes precedence and survives cleanup_temp_inputs
+            u.save_studio_model_config(u.TEXTURE_FIX_VAE_FILE, u.W4A8_TEXT_ENCODER_FILE)
+            u.cleanup_temp_inputs(['studio_model_config.json'])
+            self.assertEqual(u.get_active_vae_filename(), u.TEXTURE_FIX_VAE_FILE)
+            self.assertEqual(u.get_active_text_encoder_filename(), u.W4A8_TEXT_ENCODER_FILE)
+        c1 = source(self.nb['cells'][1])
+        self.assertIn('use_texture_fix_vae = True', c1)
+        self.assertIn('use_w4a8_text_encoder = True', c1)
+        self.assertIn('madebyollin/texture-fix-vae-for-qwen-image-2.1', c1)
+        for idx in (4, 5):
+            src = source(self.nb['cells'][idx])
+            self.assertIn('"clip_name": get_active_text_encoder_filename()', src)
+            self.assertIn('"vae_name": get_active_vae_filename()', src)
+
+    def test_pruna_v02_and_official_turbo_8step_presets(self):
+        u = self.utils
+        # 1. PrunaAI v0.2 (6-step, dynamic shifting, KV cache ON)
+        p_reg = u.PRESET_LORA_REGISTRY[u.PRUNA_V02_6STEP_LORA_FILE]
+        self.assertEqual(
+            p_reg['url'],
+            'https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/loras/p_q_image_2.1_6_steps_v0.2_comfyui_bf16.safetensors',
+        )
+        p_active = u.collect_active_loras([(u.PRUNA_V02_6STEP_LORA_FILE, '', -1)])
+        self.assertEqual(p_active[0]['strength_model'], 1.0)
+        steps, cfg, sampler, accel = u.optimize_sampling_for_active_loras(p_active, 20, 2.5, 'heun', auto_optimize=False)
+        self.assertEqual((steps, cfg, sampler), (6, 1.0, 'euler'))
+        self.assertEqual(accel['mode'], 'pruna_6step_v02')
+        self.assertTrue(accel['use_dynamic_shifting'])
+        self.assertFalse(accel['bypass_kv_cache'])
+        wf = {
+            'unet_loader': {'inputs': {}, 'class_type': 'UNETLoader'},
+            'qwen_cache': {'inputs': {'device': 'auto', 'dtype': 'int8', 'model': ['unet_loader', 0]}, 'class_type': 'QwenImage21Cache'},
+            'text_encode_edit': {'inputs': {'images.image_1': ['load_input_image', 0], 'negative_prompt': 'bad'}, 'class_type': 'TextEncodeQwenImage21'},
+            'ksampler': {'inputs': {'seed': 11, 'steps': 6, 'positive': ['text_encode_edit', 0], 'latent_image': ['text_encode_edit', 2], 'model': ['qwen_cache', 0]}, 'class_type': 'KSampler'},
+        }
+        m, c = u.build_lora_chain(wf, p_active, ['unet_loader', 0], ['clip_loader', 0], check_disk=False)
+        wf['qwen_cache']['inputs']['model'] = m
+        self.assertEqual(c, ['clip_loader', 0])
+        self.assertEqual(wf['lora_loader_1']['class_type'], 'LoraLoaderModelOnly')
+        u.apply_acceleration_to_workflow(wf, p_active, steps=steps, cfg=cfg, sampler_name=sampler)
+        self.assertIn('qwen_cache', wf)
+        self.assertEqual(wf['turbo_sigmas']['inputs']['nodes'], '1.0, 0.925, 0.85, 0.625, 0.375, 0.125')
+        self.assertEqual((wf['turbo_sigmas']['inputs']['base_shift'], wf['turbo_sigmas']['inputs']['max_shift']), (0.5, 0.9))
+        self.assertEqual(u.format_active_loras_badge(p_active), '1 Active (⚡ Pruna v0.2 6-Step)')
+
+        # Verify 1024x1024 (64x64 latent = 4096 tokens) dynamic shift matches Pruna's comfyui_manual_sigmas!
+        fake_torch = types.ModuleType('torch')
+        fake_torch.float32 = 'float32'
+        fake_torch.Tensor = list
+        fake_torch.tensor = lambda data, **kwargs: list(data)
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(u, 'get_engine_dir', return_value=tmp), \
+             mock.patch.object(u.urllib.request, 'urlopen', side_effect=OSError('offline')), \
+             mock.patch.dict(sys.modules, {'torch': fake_torch}):
+            u.ensure_custom_nodes_installed()
+            node_file = Path(tmp) / 'custom_nodes' / 'qwen_turbo_nodes.py'
+            mod = types.ModuleType('qwen_turbo_nodes')
+            exec(compile(node_file.read_text(encoding='utf-8'), str(node_file), 'exec'), mod.__dict__)
+            class FakeLatent:
+                shape = (1, 64, 64, 64)
+            sigmas, = mod.QwenTurboSigmas().get_sigmas({'samples': FakeLatent()}, nodes=u.PRUNA_V02_6STEP_NODES, base_shift=0.5, max_shift=0.9)
+            expected = [1.0, 0.961054, 0.918949, 0.769302, 0.545554, 0.222292, 0.0]
+            for got, exp in zip(sigmas, expected):
+                self.assertAlmostEqual(got, exp, places=4)
+
+        # 2. Official Qwen-Image-2.1-Turbo LoRA (8-step, fixed sigmas, KV cache ON)
+        t_reg = u.PRESET_LORA_REGISTRY[u.OFFICIAL_TURBO_8STEP_LORA_FILE]
+        self.assertEqual(
+            t_reg['url'],
+            'https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/loras/qwen_image_2.1_turbo_lora_avg_rank_178_bf16.safetensors',
+        )
+        t_active = u.collect_active_loras([(u.OFFICIAL_TURBO_8STEP_LORA_FILE, '', -1)])
+        self.assertEqual(t_active[0]['strength_model'], 1.0)
+        steps, cfg, sampler, accel = u.optimize_sampling_for_active_loras(t_active, 20, 2.5, 'heun', auto_optimize=False)
+        self.assertEqual((steps, cfg, sampler), (8, 1.0, 'euler'))
+        self.assertEqual(accel['mode'], 'official_turbo_8step')
+        self.assertFalse(accel['use_dynamic_shifting'])
+        self.assertFalse(accel['bypass_kv_cache'])
+        wf2 = {
+            'unet_loader': {'inputs': {}, 'class_type': 'UNETLoader'},
+            'qwen_cache': {'inputs': {'device': 'auto', 'dtype': 'int8', 'model': ['unet_loader', 0]}, 'class_type': 'QwenImage21Cache'},
+            'text_encode_edit': {'inputs': {'images.image_1': ['load_input_image', 0], 'negative_prompt': 'bad'}, 'class_type': 'TextEncodeQwenImage21'},
+            'ksampler': {'inputs': {'seed': 12, 'steps': 8, 'positive': ['text_encode_edit', 0], 'latent_image': ['text_encode_edit', 2], 'model': ['qwen_cache', 0]}, 'class_type': 'KSampler'},
+        }
+        m2, _ = u.build_lora_chain(wf2, t_active, ['unet_loader', 0], ['clip_loader', 0], check_disk=False)
+        wf2['qwen_cache']['inputs']['model'] = m2
+        u.apply_acceleration_to_workflow(wf2, t_active, steps=steps, cfg=cfg, sampler_name=sampler)
+        self.assertIn('qwen_cache', wf2)
+        self.assertEqual(wf2['turbo_sigmas']['inputs']['nodes'], u.OFFICIAL_TURBO_8STEP_NODES)
+        self.assertEqual((wf2['turbo_sigmas']['inputs']['base_shift'], wf2['turbo_sigmas']['inputs']['max_shift']), (0.0, 0.0))
+        self.assertEqual(u.format_active_loras_badge(t_active), '1 Active (⚡ Official Turbo 8-Step)')
+
+        # 3. Mutual exclusion across all acceleration adapters
+        for pair in [
+            (u.PRUNA_V02_6STEP_LORA_FILE, u.OFFICIAL_TURBO_8STEP_LORA_FILE),
+            (u.PRUNA_V02_6STEP_LORA_FILE, u.LIGHTNING_V2_RL_LORA_FILE),
+            (u.OFFICIAL_TURBO_8STEP_LORA_FILE, u.DMD2_2STEP_LORA_FILE),
+            (u.OFFICIAL_TURBO_8STEP_LORA_FILE, u.VIGGLE_TURBO_UNET_FILE),
+        ]:
+            with self.assertRaisesRegex(ValueError, 'multiple acceleration'):
+                u.collect_active_loras([(pair[0], '', 1), (pair[1], '', 1)])
+
+        # 4. Cell 2 defaults & all 4 dropdowns in Cells 5, 6, 6B
+        c2 = next(source(c) for c in self.nb['cells'] if source(c).startswith('# @title 2.'))
+        self.assertIn('download_pruna_6step_v02 = True', c2)
+        self.assertIn('download_official_turbo_8step = True', c2)
+        self.assertNotIn('download_viggle_turbo_6step', c2)
+        for cell in [c for c in self.nb['cells'] if source(c).startswith(('# @title 5.', '# @title 6.', '# @title 6B.'))]:
+            src = source(cell)
+            for slot in ('primary', 'secondary', 'tertiary', 'quaternary'):
+                row = next(line for line in src.splitlines() if line.startswith(slot + '_lora = '))
+                options = json.loads(row.split('# @param ', 1)[1])
+                resolved = {u.resolve_lora_selection(opt) for opt in options if opt not in ('None', 'Custom (Enter filename below)')}
+                self.assertIn(u.PRUNA_V02_6STEP_LORA_FILE, resolved)
+                self.assertIn(u.OFFICIAL_TURBO_8STEP_LORA_FILE, resolved)
+                self.assertIn('Turbo: PrunaAI v0.2 (6-Step)', options)
+                self.assertIn('Turbo: Official Qwen-Image-2.1 (8-Step)', options)
 
 
 if __name__ == '__main__':
