@@ -49,34 +49,102 @@ class NotebookTests(unittest.TestCase):
         self.assertFalse(any('Text-to-Image Generation' in title for title in titles))
         self.assertTrue(any('Multi-Image Editing' in title for title in titles))
 
-    def test_anything2real_downloads_from_supplied_google_drive_link(self):
+    def test_civitai_resolver_and_auth_redirect_safety(self):
         u = self.utils
-        gdown = types.ModuleType('gdown')
-        gdown.download = mock.Mock(return_value='/tmp/downloaded')
-        link = 'https://drive.google.com/file/d/1RA3DwpCE7ztEYl2cd4XAYJ2lm6-D_LSI/view?usp=sharing'
-        with tempfile.TemporaryDirectory() as tmp, \
-             mock.patch.dict(sys.modules, {'gdown': gdown}), \
-             mock.patch.object(u, 'verify_safetensors_file', side_effect=[(False, 0, 'missing'), (True, 304, 'ok')]), \
-             mock.patch.object(u.subprocess, 'run') as aria:
-            u.download_lora_multisource(u.PRESET_LORA_REGISTRY[u.CIVIT_ANYTHING2REAL_LORA_FILE]['url'], tmp, u.CIVIT_ANYTHING2REAL_LORA_FILE)
-            gdown.download.assert_called_once_with(link, os.path.join(tmp, u.CIVIT_ANYTHING2REAL_LORA_FILE), fuzzy=True, quiet=False)
-            aria.assert_not_called()
-        self.assertEqual(u.resolve_lora_selection(u.LEGACY_CIVIT_ANYTHING2REAL_LORA_FILE), u.CIVIT_ANYTHING2REAL_LORA_FILE)
+        # 1. Model URL prefers Qwen version over non-Qwen version and strips Authorization across R2 redirect
+        api_resp = types.SimpleNamespace(
+            status_code=200,
+            raise_for_status=lambda: None,
+            json=lambda: {
+                'modelVersions': [
+                    {'id': 111, 'baseModel': 'Flux.1 D', 'files': [{'name': 'flux.safetensors', 'primary': True, 'downloadUrl': 'https://civitai.com/api/download/models/111'}]},
+                    {'id': 222, 'baseModel': 'Qwen Image 2.1', 'files': [{'name': 'qwen.safetensors', 'primary': True, 'downloadUrl': 'https://civitai.com/api/download/models/222'}]},
+                ]
+            },
+        )
+        class _CtxResp:
+            def __init__(self, status_code, headers):
+                self.status_code = status_code
+                self.headers = headers
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
 
-    def test_drive_download_failure_gives_actionable_message(self):
+        redir_resp = _CtxResp(307, {'Location': 'https://r2.example.invalid/signed.safetensors?sig=abc'})
+        with mock.patch.object(u.requests, 'get', side_effect=[api_resp, redir_resp]) as g:
+            dl_url, hdrs, flags = u._resolve_civitai_download_url(
+                'https://civitai.com/models/2984825/qwen-image-21-manga-to-real-people-v1',
+                'tok_secret',
+                {'User-Agent': 'Mozilla/5.0'},
+                [],
+            )
+        self.assertEqual(dl_url, 'https://r2.example.invalid/signed.safetensors?sig=abc')
+        self.assertNotIn('Authorization', hdrs)
+        self.assertFalse(any('Authorization' in f for f in flags))
+        self.assertIn('token=tok_secret', g.call_args_list[1].args[0])
+
+        # 2. Login redirect & HTML 200 gate raise actionable CIVITAI_TOKEN errors
+        login_resp = _CtxResp(302, {'Location': 'https://civitai.com/login?returnUrl=/x'})
+        with mock.patch.object(u.requests, 'get', return_value=login_resp):
+            with self.assertRaisesRegex(RuntimeError, 'CIVITAI_TOKEN'):
+                u._resolve_civitai_download_url('https://civitai.com/api/download/models/3374264', '', {'User-Agent': 'Mozilla/5.0'}, [])
+
+        html_resp = _CtxResp(200, {'Content-Type': 'text/html; charset=utf-8'})
+        with mock.patch.object(u.requests, 'get', return_value=html_resp):
+            with self.assertRaisesRegex(RuntimeError, 'CIVITAI_TOKEN'):
+                u._resolve_civitai_download_url('https://civitai.com/api/download/models/3374264', '', {'User-Agent': 'Mozilla/5.0'}, [])
+
+    def test_anivive_manga2real_morereal_strengths_prompts_and_clip_probe(self):
+        import struct
         u = self.utils
-        gdown = types.ModuleType('gdown'); gdown.download = mock.Mock(return_value=None)
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(sys.modules, {'gdown': gdown}):
-            with self.assertRaisesRegex(RuntimeError, 'shared with anyone'):
-                u.download_lora_multisource(u.PRESET_LORA_REGISTRY[u.CIVIT_ANYTHING2REAL_LORA_FILE]['url'], tmp, u.CIVIT_ANYTHING2REAL_LORA_FILE)
+        self.assertEqual(u.resolve_lora_selection('AniVive (Anime to Photo)'), u.ANIVIVE_LORA_FILE)
+        self.assertEqual(u.resolve_lora_selection('Manga to Real People V1 (CivitAI)'), u.CIVIT_MANGA2REAL_LORA_FILE)
+        self.assertEqual(u.resolve_lora_selection('MoreReal (CivitAI · NO8D)'), u.CIVIT_MOREREAL_LORA_FILE)
+
+        # -1 automatic strengths & default prompts/triggers
+        ani = u.collect_active_loras([('AniVive (Anime to Photo)', '', -1)])
+        self.assertEqual(ani[0]['strength_model'], 0.85)
+        self.assertTrue(u.add_lora_triggers('', ani).startswith('Transform the image to a realistic photo'))
+        self.assertTrue(u.add_lora_triggers(u.DEFAULT_EDIT_PROMPT, ani).startswith('Transform the image to a realistic photo'))
+
+        manga = u.collect_active_loras([('Manga to Real People V1 (CivitAI)', '', -1)])
+        self.assertEqual(manga[0]['strength_model'], 1.0)
+        self.assertIn('manga or anime character', u.add_lora_triggers('', manga))
+        self.assertEqual(u.add_lora_triggers('custom manga prompt', manga), 'custom manga prompt')
+        self.assertTrue(any('Manga to Real People V1' in w for w in u.check_lora_compatibility_warnings(manga, cfg=1.0)))
+
+        more = u.collect_active_loras([('MoreReal (CivitAI · NO8D)', '', -1)])
+        self.assertEqual(more[0]['strength_model'], 0.8)
+        self.assertIn('photorealistic', u.add_lora_triggers('', more).lower())
+        self.assertIn('photorealistic', u.add_lora_triggers('keep outfit', more).lower())
+
+        # Header CLIP key probe drives LoraLoaderModelOnly vs LoraLoader dynamically
+        with tempfile.TemporaryDirectory() as tmp:
+            p_mo = Path(tmp) / 'mo.safetensors'
+            hdr_mo = json.dumps({'diffusion_model.transformer_blocks.0.attn.to_q.lora_A.weight': {'dtype': 'F16', 'shape': [1], 'data_offsets': [0, 2]}}).encode()
+            p_mo.write_bytes(struct.pack('<Q', len(hdr_mo)) + hdr_mo + b'00')
+            self.assertFalse(u.safetensors_has_clip_keys(str(p_mo)))
+            self.assertTrue(u.is_model_only_lora_filename('unknown_mo.safetensors', str(p_mo)))
+
+            p_clip = Path(tmp) / 'clip.safetensors'
+            hdr_clip = json.dumps({'lora_te_layers_0.lora_down.weight': {'dtype': 'F16', 'shape': [1], 'data_offsets': [0, 2]}}).encode()
+            p_clip.write_bytes(struct.pack('<Q', len(hdr_clip)) + hdr_clip + b'00')
+            self.assertTrue(u.safetensors_has_clip_keys(str(p_clip)))
+            self.assertFalse(u.is_model_only_lora_filename('unknown_clip.safetensors', str(p_clip)))
+
+            # Fallback when CivitAI file is not yet on disk keeps LoraLoader (safe)
+            self.assertFalse(u.is_model_only_lora_filename(u.CIVIT_MANGA2REAL_LORA_FILE, str(Path(tmp) / 'missing.safetensors')))
+            self.assertFalse(u.is_model_only_lora_filename(u.CIVIT_MOREREAL_LORA_FILE, str(Path(tmp) / 'missing.safetensors')))
 
     def test_default_strengths_and_overrides(self):
         u = self.utils
         expected = {u.DMD2_2STEP_LORA_FILE: 1.0, u.DETAIL_ENHANCER_LORA_FILE: 1.0,
-                    u.LIGHTNING_V2_RL_LORA_FILE: 1.0, u.PRUNA_V02_6STEP_LORA_FILE: 1.0,
-                    u.OFFICIAL_TURBO_8STEP_LORA_FILE: 1.0, u.ANYTHING2REAL_LORA_FILE: 0.8,
-                    u.CIVIT_ANYTHING2REAL_LORA_FILE: 0.8, u.RESTORE_LORA_FILE: 0.7,
-                    u.CONSISTENCY_LORA_FILE: 0.8, u.EXPOSURE_LORA_FILE: 0.8, u.BFS_HEAD_LORA_FILE: 1.0}
+                    u.PRUNA_V02_6STEP_LORA_FILE: 1.0, u.ANYTHING2REAL_LORA_FILE: 0.8,
+                    u.ANIVIVE_LORA_FILE: 0.85, u.CIVIT_MANGA2REAL_LORA_FILE: 1.0,
+                    u.CIVIT_MOREREAL_LORA_FILE: 0.8, u.RESTORE_LORA_FILE: 0.7,
+                    u.CONSISTENCY_LORA_FILE: 0.8, u.EXPOSURE_LORA_FILE: 0.8, u.BFS_HEAD_LORA_FILE: 1.0,
+                    u.OMNI_V02_LORA_FILE: 1.0}
         for name, value in expected.items():
             active = u.collect_active_loras([(name, '', -1)])
             self.assertEqual(active[0]['strength_model'], value)
@@ -159,11 +227,10 @@ class NotebookTests(unittest.TestCase):
 
     def test_trigger_insertion_and_four_slot_chain(self):
         u = self.utils
-        names = [u.RESTORE_LORA_FILE, u.CIVIT_ANYTHING2REAL_LORA_FILE, u.EXPOSURE_LORA_FILE, u.CONSISTENCY_LORA_FILE]
+        names = [u.RESTORE_LORA_FILE, u.CIVIT_MOREREAL_LORA_FILE, u.EXPOSURE_LORA_FILE, u.CONSISTENCY_LORA_FILE]
         active = u.collect_active_loras([(name, '', 0.8) for name in names])
         prompt = u.add_lora_triggers('A PHOTOREALISTIC portrait', active)
         self.assertEqual(prompt.lower().count('photorealistic'), 1)
-        self.assertIn('transform the image to realistic photograph', prompt)
         self.assertIn('Transform the image with balanced neutral exposure', prompt)
         self.assertEqual(u.add_lora_triggers(prompt, active), prompt)
         self.assertEqual(u.add_lora_triggers('plain', active, False), 'plain')
@@ -172,9 +239,12 @@ class NotebookTests(unittest.TestCase):
         wf = {}
         model, clip = u.build_lora_chain(wf, active, ['unet', 0], ['clip', 0], check_disk=False)
         self.assertEqual(model, ['lora_loader_4', 0])
-        self.assertEqual(clip, ['clip', 0])
-        for i in range(1, 5):
-            self.assertEqual(wf[f'lora_loader_{i}']['class_type'], 'LoraLoaderModelOnly')
+        self.assertEqual(wf['lora_loader_1']['class_type'], 'LoraLoaderModelOnly')
+        self.assertEqual(wf['lora_loader_3']['class_type'], 'LoraLoaderModelOnly')
+        self.assertEqual(wf['lora_loader_4']['class_type'], 'LoraLoaderModelOnly')
+        # Unknown CivitAI file not yet on disk uses LoraLoader safely (until header probe checks it on disk)
+        self.assertEqual(wf['lora_loader_2']['class_type'], 'LoraLoader')
+        self.assertEqual(clip, ['lora_loader_2', 1])
         for i in range(2, 5):
             self.assertEqual(wf[f'lora_loader_{i}']['inputs']['model'], [f'lora_loader_{i-1}', 0])
         with self.assertRaisesRegex(ValueError, 'more than once'):
@@ -203,10 +273,16 @@ class NotebookTests(unittest.TestCase):
                 row = next(line for line in src.splitlines() if line.startswith(slot + '_lora = '))
                 options = json.loads(row.split('# @param ', 1)[1])
                 resolved = {u.resolve_lora_selection(opt) for opt in options if opt not in ('None', 'Custom (Enter filename below)')}
-                for name in (u.CIVIT_ANYTHING2REAL_LORA_FILE, u.DETAIL_ENHANCER_LORA_FILE, u.DMD2_2STEP_LORA_FILE,
-                             u.RESTORE_LORA_FILE, u.EXPOSURE_LORA_FILE, u.CONSISTENCY_LORA_FILE):
+                for name in (u.ANYTHING2REAL_LORA_FILE, u.ANIVIVE_LORA_FILE, u.CIVIT_MANGA2REAL_LORA_FILE,
+                             u.CIVIT_MOREREAL_LORA_FILE, u.DETAIL_ENHANCER_LORA_FILE, u.DMD2_2STEP_LORA_FILE,
+                             u.PRUNA_V02_6STEP_LORA_FILE, u.RESTORE_LORA_FILE, u.EXPOSURE_LORA_FILE,
+                             u.CONSISTENCY_LORA_FILE, u.OMNI_V02_LORA_FILE, u.BFS_HEAD_LORA_FILE):
                     self.assertIn(name, resolved)
                 self.assertIn('Turbo: DMD2 V1.5 (2-Step)', options)
+                self.assertIn('Turbo: PrunaAI v0.2 (6-Step)', options)
+                self.assertIn('AniVive (Anime to Photo)', options)
+                self.assertIn('Manga to Real People V1 (CivitAI)', options)
+                self.assertIn('MoreReal (CivitAI · NO8D)', options)
             self.assertIn('add_lora_triggers(', src)
         cell2 = next(source(c) for c in self.nb['cells'] if source(c).startswith('# @title 2.'))
         self.assertIn('DMD2_2STEP_LORA_FILE', cell2)
@@ -361,21 +437,21 @@ class NotebookTests(unittest.TestCase):
         head = next(source(c) for c in self.nb['cells'] if source(c).startswith('# @title 6.'))
         head = head.replace('seed = -1 # @param', 'seed = 123 # @param')
         head = head.replace('tertiary_lora = "None" # @param', f'tertiary_lora = "{u.EXPOSURE_LORA_FILE}" # @param')
-        head = head.replace('quaternary_lora = "None" # @param', f'quaternary_lora = "{u.CIVIT_ANYTHING2REAL_LORA_FILE}" # @param')
+        head = head.replace('quaternary_lora = "None" # @param', f'quaternary_lora = "{u.ANIVIVE_LORA_FILE}" # @param')
         with mock.patch.dict(sys.modules, {'qwen_studio_utils': u}):
             namespace = {}
             exec(compile(head, 'head', 'exec'), namespace)
         wf = seen[0]
         prompt = wf['text_encode_head']['inputs']['prompt']
         self.assertIn('Transform the image with balanced neutral exposure', prompt)
-        self.assertIn('transform the image to realistic photograph', prompt)
+        self.assertIn('Transform the image to a realistic photo', prompt)
         self.assertEqual(prompt.count('head_swap:'), 1)
         self.assertIn('lora_loader_3', wf)
         self.assertEqual(wf['lora_loader_2']['inputs']['strength_model'], 0.8)
-        self.assertEqual(wf['lora_loader_3']['inputs']['strength_model'], 0.8)
+        self.assertEqual(wf['lora_loader_3']['inputs']['strength_model'], 0.85)
         cfg = namespace['_CELL6_LAST_CONFIG']
         self.assertEqual(cfg['tertiary_lora'], u.EXPOSURE_LORA_FILE)
-        self.assertEqual(cfg['quaternary_lora'], u.CIVIT_ANYTHING2REAL_LORA_FILE)
+        self.assertEqual(cfg['quaternary_lora'], u.ANIVIVE_LORA_FILE)
         u.load_or_reuse_reference_image = lambda **kwargs: img
         u.load_multiple_raw_images = lambda **kwargs: [('target', img)]
         captured = []
@@ -384,9 +460,9 @@ class NotebookTests(unittest.TestCase):
             exec(compile(next(source(c) for c in self.nb['cells'] if source(c).startswith('# @title 6B.')), 'head_batch', 'exec'), namespace)
         batch = captured[0]
         self.assertEqual(batch['base_seed'], 123)
-        self.assertEqual([x['name'] for x in batch['active_loras']], [u.BFS_HEAD_LORA_FILE, u.EXPOSURE_LORA_FILE, u.CIVIT_ANYTHING2REAL_LORA_FILE])
+        self.assertEqual([x['name'] for x in batch['active_loras']], [u.BFS_HEAD_LORA_FILE, u.EXPOSURE_LORA_FILE, u.ANIVIVE_LORA_FILE])
         self.assertIn('Transform the image with balanced neutral exposure', batch['final_prompt'])
-        self.assertIn('transform the image to realistic photograph', batch['final_prompt'])
+        self.assertIn('Transform the image to a realistic photo', batch['final_prompt'])
 
     def test_huggingface_blob_url_is_rewritten(self):
         u = self.utils
@@ -451,16 +527,21 @@ class NotebookTests(unittest.TestCase):
 
     def test_removed_redundant_turbos_are_gone_from_registry_and_dropdowns(self):
         u = self.utils
-        for removed in (u.LIGHTNING_LORA_FILE, u.VIGGLE_TURBO_UNET_FILE, u.VIGGLE_TURBO_LORA_R128, u.VIGGLE_TURBO_LORA_R256):
+        for removed in (u.LIGHTNING_LORA_FILE, u.LIGHTNING_V2_RL_LORA_FILE, u.OFFICIAL_TURBO_8STEP_LORA_FILE,
+                        u.VIGGLE_TURBO_UNET_FILE, u.VIGGLE_TURBO_LORA_R128, u.VIGGLE_TURBO_LORA_R256,
+                        'civit_anything2real_google_drive.safetensors'):
             self.assertNotIn(removed, u.PRESET_LORA_REGISTRY)
         c2 = next(source(c) for c in self.nb['cells'] if source(c).startswith('# @title 2.'))
-        self.assertNotIn('download_viggle_turbo_6step', c2)
+        for removed_flag in ('download_viggle_turbo_6step', 'download_lightning_4step',
+                             'download_official_turbo_8step', 'download_civit_anything2real'):
+            self.assertNotIn(removed_flag, c2)
         for cell in [c for c in self.nb['cells'] if source(c).startswith(('# @title 5.', '# @title 6.', '# @title 6B.'))]:
             src = source(cell)
             for slot in ('primary', 'secondary', 'tertiary', 'quaternary'):
                 row = next(line for line in src.splitlines() if line.startswith(slot + '_lora = '))
-                self.assertNotIn('Lightning v1 Legacy', row)
-                self.assertNotIn('Viggle', row)
+                for bad in ('Lightning v1 Legacy', 'Lightning v2-RL', 'Official Qwen-Image-2.1 (8-Step)',
+                            'Anything2Real (Google Drive)', 'Viggle'):
+                    self.assertNotIn(bad, row)
 
     def test_omni_v02_lora_and_kohya_key_normalization(self):
         import struct
@@ -472,20 +553,22 @@ class NotebookTests(unittest.TestCase):
         )
         self.assertEqual(reg['default_strength'], 1.0)
         self.assertTrue(reg['model_only'])
+        self.assertEqual(u.resolve_lora_selection('Omni v0.2 (Uncensored) [NSFW]'), u.OMNI_V02_LORA_FILE)
         self.assertEqual(u.resolve_lora_selection('Omni v0.2 (Uncensored)'), u.OMNI_V02_LORA_FILE)
+        self.assertIn('NSFW', reg.get('tags', []))
 
         # Omni v0.2 stacks cleanly with Turbo + BFS Head Swap via LoraLoaderModelOnly
         active = u.collect_active_loras([
             ('BFS Head Swap V1.1', '', -1),
-            ('Omni v0.2 (Uncensored)', '', -1),
-            ('Turbo: Official Qwen-Image-2.1 (8-Step)', '', -1),
+            ('Omni v0.2 (Uncensored) [NSFW]', '', -1),
+            ('Turbo: PrunaAI v0.2 (6-Step)', '', -1),
         ])
         wf = {}
         m, c = u.build_lora_chain(wf, active, ['unet', 0], ['clip', 0], check_disk=False)
         self.assertEqual(c, ['clip', 0])
         self.assertEqual([wf[f'lora_loader_{i}']['class_type'] for i in (1, 2, 3)], ['LoraLoaderModelOnly'] * 3)
         self.assertEqual(wf['lora_loader_2']['inputs']['lora_name'], u.OMNI_V02_LORA_FILE)
-        warnings = u.check_lora_compatibility_warnings(u.collect_active_loras([('Omni v0.2 (Uncensored)', '', -1)]), cfg=1.0)
+        warnings = u.check_lora_compatibility_warnings(u.collect_active_loras([('Omni v0.2 (Uncensored) [NSFW]', '', -1)]), cfg=1.0)
         self.assertTrue(any('Omni v0.2' in w for w in warnings))
 
         # Test bit-exact, idempotent Kohya -> ComfyUI Qwen-Image-2.1 key conversion
@@ -529,7 +612,60 @@ class NotebookTests(unittest.TestCase):
             src = source(cell)
             for slot in ('primary', 'secondary', 'tertiary', 'quaternary'):
                 row = next(line for line in src.splitlines() if line.startswith(slot + '_lora = '))
-                self.assertIn('Omni v0.2 (Uncensored)', row)
+                self.assertIn('Omni v0.2 (Uncensored) [NSFW]', row)
+
+    def test_nsfw_realism_transform_and_anime2real_sunburst(self):
+        u = self.utils
+        rt_reg = u.PRESET_LORA_REGISTRY[u.REALISM_TRANSFORM_LORA_FILE]
+        sb_reg = u.PRESET_LORA_REGISTRY[u.ANIME2REAL_SUNBURST_LORA_FILE]
+        self.assertIn('NSFW', rt_reg['tags'])
+        self.assertIn('NSFW', sb_reg['tags'])
+        self.assertEqual(rt_reg['url'], 'https://drive.google.com/file/d/1xqZIGblPDDWsYOAa6Onw6JxwWHRqk6kY/view?usp=sharing')
+        self.assertEqual(sb_reg['url'], 'https://drive.google.com/file/d/1-mFtsAM6b8yd97XsN4-MrpbkhG_izHgc/view?usp=sharing')
+        self.assertEqual(rt_reg['source_page'], 'https://civitai.red/models/2985682/realism-transform?modelVersionId=3384983')
+        self.assertEqual(sb_reg['source_page'], 'https://civitai.red/models/2959676/anime2real-gpt-image-25-sunburst-edition?modelVersionId=3457198')
+
+        self.assertEqual(u.resolve_lora_selection('Realism Transform [NSFW]'), u.REALISM_TRANSFORM_LORA_FILE)
+        self.assertEqual(u.resolve_lora_selection('Anime2Real Sunburst v2.5 [NSFW]'), u.ANIME2REAL_SUNBURST_LORA_FILE)
+        self.assertEqual(u.resolve_lora_selection('Anime2Real (gpt-image 2.5-sunburst edition)'), u.ANIME2REAL_SUNBURST_LORA_FILE)
+
+        rt = u.collect_active_loras([('Realism Transform [NSFW]', '', -1)])
+        sb = u.collect_active_loras([('Anime2Real Sunburst v2.5 [NSFW]', '', -1)])
+        self.assertEqual(rt[0]['strength_model'], 1.0)
+        self.assertEqual(sb[0]['strength_model'], 1.0)
+
+        self.assertEqual(u.add_lora_triggers('', rt), 'transform into realistic style.')
+        self.assertEqual(u.add_lora_triggers(u.DEFAULT_EDIT_PROMPT, rt), 'transform into realistic style.')
+        self.assertEqual(u.add_lora_triggers('transform into realistic style.', rt).lower().count('transform into realistic style.'), 1)
+        self.assertIn('transform into realistic style.', u.add_lora_triggers('red dress', rt))
+
+        self.assertEqual(u.add_lora_triggers('', sb), u.ANIME2REAL_SUNBURST_TRIGGER)
+        self.assertEqual(u.add_lora_triggers(u.DEFAULT_EDIT_PROMPT, sb), u.ANIME2REAL_SUNBURST_TRIGGER)
+        self.assertEqual(u.add_lora_triggers(u.ANIME2REAL_SUNBURST_TRIGGER, sb).lower().count('curvy and fit body'), 1)
+
+        # Verify Google Drive gdown download routing works cleanly for both new presets
+        gdown = types.ModuleType('gdown')
+        gdown.download = mock.Mock(return_value='/tmp/ok')
+        for reg, fname in [(rt_reg, u.REALISM_TRANSFORM_LORA_FILE), (sb_reg, u.ANIME2REAL_SUNBURST_LORA_FILE)]:
+            with tempfile.TemporaryDirectory() as tmp, \
+                 mock.patch.dict(sys.modules, {'gdown': gdown}), \
+                 mock.patch.object(u, 'verify_safetensors_file', side_effect=[(False, 0, 'missing'), (True, 150.0, 'ok')]):
+                plat, sz = u.download_lora_multisource(reg['url'], tmp, fname)
+                self.assertEqual(plat, 'Google Drive')
+                self.assertEqual(sz, 150.0)
+                gdown.download.assert_called_with(reg['url'], os.path.join(tmp, fname), fuzzy=True, quiet=False)
+
+        c2 = next(source(c) for c in self.nb['cells'] if source(c).startswith('# @title 2.'))
+        self.assertIn('download_realism_transform = False', c2)
+        self.assertIn('download_anime2real_sunburst = False', c2)
+        for cell in [c for c in self.nb['cells'] if source(c).startswith(('# @title 5.', '# @title 6.', '# @title 6B.'))]:
+            src = source(cell)
+            for slot in ('primary', 'secondary', 'tertiary', 'quaternary'):
+                row = next(line for line in src.splitlines() if line.startswith(slot + '_lora = '))
+                options = json.loads(row.split('# @param ', 1)[1])
+                self.assertIn('Realism Transform [NSFW]', options)
+                self.assertIn('Anime2Real Sunburst v2.5 [NSFW]', options)
+                self.assertIn('Omni v0.2 (Uncensored) [NSFW]', options)
 
     def test_preview_cap_and_cell6b_defaults_in_sync(self):
         u = self.utils
@@ -676,7 +812,7 @@ class NotebookTests(unittest.TestCase):
         u = self.utils
         cell = next(source(c) for c in self.nb['cells'] if source(c).startswith('# @title 5. Multi-Image'))
         cell = cell.replace('seed = -1 # @param', 'seed = 123 # @param')
-        cell = cell.replace('secondary_lora = "None" # @param', f'secondary_lora = "{u.CIVIT_ANYTHING2REAL_LORA_FILE}" # @param')
+        cell = cell.replace('secondary_lora = "None" # @param', f'secondary_lora = "{u.ANIVIVE_LORA_FILE}" # @param')
         cell = cell.replace('tertiary_lora = "None" # @param', f'tertiary_lora = "{u.RESTORE_LORA_FILE}" # @param')
         cell = cell.replace('quaternary_lora = "None" # @param', f'quaternary_lora = "{u.EXPOSURE_LORA_FILE}" # @param')
         items = [('landscape.png', Image.new('RGB', (400, 200))), ('portrait.png', Image.new('RGB', (200, 400))), ('bad.png', Image.new('RGB', (200, 200)))]
@@ -709,7 +845,7 @@ class NotebookTests(unittest.TestCase):
             for wf, _, _, _, _ in calls:
                 self.assertIn('lora_loader_4', wf)
                 self.assertIn('Transform the image with balanced neutral exposure', wf['text_encode_edit']['inputs']['prompt'])
-                self.assertIn('transform the image to realistic photograph', wf['text_encode_edit']['inputs']['prompt'])
+                self.assertIn('Transform the image to a realistic photo', wf['text_encode_edit']['inputs']['prompt'])
             self.assertEqual(len(namespace['batch_failures']), 1)
             import zipfile
             archives = list(Path(tmp).glob('*.zip'))
@@ -717,61 +853,12 @@ class NotebookTests(unittest.TestCase):
             with zipfile.ZipFile(archives[0]) as archive:
                 self.assertEqual(sorted(archive.namelist()), ['result1.png', 'result3.png'])
 
-    def test_lightning_v2_rl_preset_fixed_sigmas_and_kv_cache(self):
+    def test_removed_4step_not_in_registry_or_dropdowns(self):
         u = self.utils
-        reg = u.PRESET_LORA_REGISTRY[u.LIGHTNING_V2_RL_LORA_FILE]
-        self.assertEqual(
-            reg['url'],
-            'https://huggingface.co/lightx2v/Qwen-Image-2.1-Lightning-v2-RL/resolve/main/qwen_image_21_lightning_v2_rl_4steps_lora_rank64.safetensors',
-        )
-        self.assertEqual(reg['steps'], 4)
-        self.assertEqual(reg['cfg'], 1.0)
-        self.assertEqual(reg['nodes'], '1.0, 0.95418, 0.89508, 0.704534')
-        self.assertFalse(reg['use_dynamic_shifting'])
-        self.assertTrue(reg['use_kv_cache'])
-
-        active = u.collect_active_loras([(u.LIGHTNING_V2_RL_LORA_FILE, '', -1)])
-        self.assertEqual(active[0]['strength_model'], 1.0)
-        steps, cfg, sampler, accel = u.optimize_sampling_for_active_loras(active, 20, 2.5, 'heun', auto_optimize=False)
-        self.assertEqual((steps, cfg, sampler), (4, 1.0, 'euler'))
-        self.assertEqual(accel['mode'], 'lightning_v2_rl_4step')
-        self.assertFalse(accel['bypass_kv_cache'])
-        self.assertFalse(accel['use_dynamic_shifting'])
-
-        wf = {
-            'unet_loader': {'inputs': {}, 'class_type': 'UNETLoader'},
-            'qwen_cache': {'inputs': {'device': 'auto', 'dtype': 'int8', 'model': ['unet_loader', 0]}, 'class_type': 'QwenImage21Cache'},
-            'text_encode_edit': {'inputs': {'images.image_1': ['load_input_image', 0], 'negative_prompt': 'bad'}, 'class_type': 'TextEncodeQwenImage21'},
-            'ksampler': {'inputs': {'seed': 55, 'steps': 4, 'positive': ['text_encode_edit', 0], 'latent_image': ['text_encode_edit', 2], 'model': ['qwen_cache', 0]}, 'class_type': 'KSampler'},
-        }
-        model, clip = u.build_lora_chain(wf, active, ['unet_loader', 0], ['clip_loader', 0], check_disk=False)
-        wf['qwen_cache']['inputs']['model'] = model
-        self.assertEqual(clip, ['clip_loader', 0])
-        self.assertEqual(wf['lora_loader_1']['class_type'], 'LoraLoaderModelOnly')
-        u.apply_acceleration_to_workflow(wf, active, steps=steps, cfg=cfg, sampler_name=sampler)
-        # v2-RL keeps KV cache enabled!
-        self.assertIn('qwen_cache', wf)
-        self.assertEqual(wf['basic_guider']['inputs']['model'], ['qwen_cache', 0])
-        self.assertEqual(wf['turbo_sigmas']['inputs']['nodes'], '1.0, 0.95418, 0.89508, 0.704534')
-        self.assertEqual(wf['turbo_sigmas']['inputs']['base_shift'], 0.0)
-        self.assertEqual(wf['turbo_sigmas']['inputs']['max_shift'], 0.0)
-        self.assertEqual(wf['turbo_sigmas']['inputs']['latent'], ['text_encode_edit', 2])
-        self.assertEqual(u.format_active_loras_badge(active), '1 Active (⚡ Lightning v2-RL 4-Step)')
-
-        for other in (u.LIGHTNING_LORA_FILE, u.DMD2_2STEP_LORA_FILE, u.VIGGLE_TURBO_UNET_FILE):
-            with self.assertRaisesRegex(ValueError, 'either Lightning or Viggle'):
-                u.collect_active_loras([(u.LIGHTNING_V2_RL_LORA_FILE, '', 1), (other, '', 1)])
-
+        self.assertNotIn(u.LIGHTNING_V2_RL_LORA_FILE, u.PRESET_LORA_REGISTRY)
+        self.assertNotIn('Turbo: LightX2V Lightning v2-RL (4-Step)', u.LORA_DROPDOWN_LABEL_TO_FILE)
         cell2 = next(source(c) for c in self.nb['cells'] if source(c).startswith('# @title 2.'))
-        self.assertIn('LIGHTNING_V2_RL_LORA_FILE', cell2)
-        for cell in [c for c in self.nb['cells'] if source(c).startswith(('# @title 5.', '# @title 6.', '# @title 6B.'))]:
-            src = source(cell)
-            for slot in ('primary', 'secondary', 'tertiary', 'quaternary'):
-                row = next(line for line in src.splitlines() if line.startswith(slot + '_lora = '))
-                options = json.loads(row.split('# @param ', 1)[1])
-                resolved = {u.resolve_lora_selection(opt) for opt in options if opt not in ('None', 'Custom (Enter filename below)')}
-                self.assertIn(u.LIGHTNING_V2_RL_LORA_FILE, resolved)
-                self.assertIn('Turbo: LightX2V Lightning v2-RL (4-Step)', options)
+        self.assertNotIn('LIGHTNING_V2_RL_LORA_FILE', cell2)
 
     def test_gpu_vae_precision_and_server_flags(self):
         u = self.utils
@@ -867,6 +954,7 @@ class NotebookTests(unittest.TestCase):
     def test_atomic_stream_download_and_opaque_alpha_strip(self):
         u = self.utils
         class FakeResp:
+            headers = {}
             def __enter__(self): return self
             def __exit__(self, *a): pass
             def raise_for_status(self): pass
@@ -964,7 +1052,7 @@ class NotebookTests(unittest.TestCase):
             ns = {}
             exec(compile(cell2, 'cell2', 'exec'), ns)
         self.assertIn(u.BFS_HEAD_LORA_FILE, calls)
-        self.assertIn(u.LIGHTNING_V2_RL_LORA_FILE, calls)
+        self.assertIn(u.PRUNA_V02_6STEP_LORA_FILE, calls)
         self.assertIn('FAILED', ns['results_rows'])
         self.assertIn('DOWNLOADED', ns['results_rows'])
 
@@ -1101,47 +1189,25 @@ class NotebookTests(unittest.TestCase):
             for got, exp in zip(sigmas, expected):
                 self.assertAlmostEqual(got, exp, places=4)
 
-        # 2. Official Qwen-Image-2.1-Turbo LoRA (8-step, fixed sigmas, KV cache ON)
-        t_reg = u.PRESET_LORA_REGISTRY[u.OFFICIAL_TURBO_8STEP_LORA_FILE]
-        self.assertEqual(
-            t_reg['url'],
-            'https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/loras/qwen_image_2.1_turbo_lora_avg_rank_178_bf16.safetensors',
-        )
-        t_active = u.collect_active_loras([(u.OFFICIAL_TURBO_8STEP_LORA_FILE, '', -1)])
-        self.assertEqual(t_active[0]['strength_model'], 1.0)
-        steps, cfg, sampler, accel = u.optimize_sampling_for_active_loras(t_active, 20, 2.5, 'heun', auto_optimize=False)
-        self.assertEqual((steps, cfg, sampler), (8, 1.0, 'euler'))
-        self.assertEqual(accel['mode'], 'official_turbo_8step')
-        self.assertFalse(accel['use_dynamic_shifting'])
-        self.assertFalse(accel['bypass_kv_cache'])
-        wf2 = {
-            'unet_loader': {'inputs': {}, 'class_type': 'UNETLoader'},
-            'qwen_cache': {'inputs': {'device': 'auto', 'dtype': 'int8', 'model': ['unet_loader', 0]}, 'class_type': 'QwenImage21Cache'},
-            'text_encode_edit': {'inputs': {'images.image_1': ['load_input_image', 0], 'negative_prompt': 'bad'}, 'class_type': 'TextEncodeQwenImage21'},
-            'ksampler': {'inputs': {'seed': 12, 'steps': 8, 'positive': ['text_encode_edit', 0], 'latent_image': ['text_encode_edit', 2], 'model': ['qwen_cache', 0]}, 'class_type': 'KSampler'},
-        }
-        m2, _ = u.build_lora_chain(wf2, t_active, ['unet_loader', 0], ['clip_loader', 0], check_disk=False)
-        wf2['qwen_cache']['inputs']['model'] = m2
-        u.apply_acceleration_to_workflow(wf2, t_active, steps=steps, cfg=cfg, sampler_name=sampler)
-        self.assertIn('qwen_cache', wf2)
-        self.assertEqual(wf2['turbo_sigmas']['inputs']['nodes'], u.OFFICIAL_TURBO_8STEP_NODES)
-        self.assertEqual((wf2['turbo_sigmas']['inputs']['base_shift'], wf2['turbo_sigmas']['inputs']['max_shift']), (0.0, 0.0))
-        self.assertEqual(u.format_active_loras_badge(t_active), '1 Active (⚡ Official Turbo 8-Step)')
-
-        # 3. Mutual exclusion across all acceleration adapters
+        # 2. Mutual exclusion across remaining acceleration adapters
         for pair in [
-            (u.PRUNA_V02_6STEP_LORA_FILE, u.OFFICIAL_TURBO_8STEP_LORA_FILE),
-            (u.PRUNA_V02_6STEP_LORA_FILE, u.LIGHTNING_V2_RL_LORA_FILE),
-            (u.OFFICIAL_TURBO_8STEP_LORA_FILE, u.DMD2_2STEP_LORA_FILE),
-            (u.OFFICIAL_TURBO_8STEP_LORA_FILE, u.VIGGLE_TURBO_UNET_FILE),
+            (u.PRUNA_V02_6STEP_LORA_FILE, u.DMD2_2STEP_LORA_FILE),
+            (u.PRUNA_V02_6STEP_LORA_FILE, u.VIGGLE_TURBO_UNET_FILE),
+            (u.DMD2_2STEP_LORA_FILE, u.VIGGLE_TURBO_UNET_FILE),
         ]:
             with self.assertRaisesRegex(ValueError, 'multiple acceleration'):
                 u.collect_active_loras([(pair[0], '', 1), (pair[1], '', 1)])
 
-        # 4. Cell 2 defaults & all 4 dropdowns in Cells 5, 6, 6B
+        # 3. Cell 2 defaults & all 4 dropdowns in Cells 5, 6, 6B
         c2 = next(source(c) for c in self.nb['cells'] if source(c).startswith('# @title 2.'))
         self.assertIn('download_pruna_6step_v02 = True', c2)
-        self.assertIn('download_official_turbo_8step = True', c2)
+        self.assertIn('download_dmd2_2step = True', c2)
+        self.assertIn('download_anivive = False', c2)
+        self.assertIn('download_civit_manga2real = False', c2)
+        self.assertIn('download_civit_morereal = False', c2)
+        self.assertNotIn('download_official_turbo_8step', c2)
+        self.assertNotIn('download_lightning_4step', c2)
+        self.assertNotIn('download_civit_anything2real', c2)
         self.assertNotIn('download_viggle_turbo_6step', c2)
         for cell in [c for c in self.nb['cells'] if source(c).startswith(('# @title 5.', '# @title 6.', '# @title 6B.'))]:
             src = source(cell)
@@ -1150,9 +1216,87 @@ class NotebookTests(unittest.TestCase):
                 options = json.loads(row.split('# @param ', 1)[1])
                 resolved = {u.resolve_lora_selection(opt) for opt in options if opt not in ('None', 'Custom (Enter filename below)')}
                 self.assertIn(u.PRUNA_V02_6STEP_LORA_FILE, resolved)
-                self.assertIn(u.OFFICIAL_TURBO_8STEP_LORA_FILE, resolved)
                 self.assertIn('Turbo: PrunaAI v0.2 (6-Step)', options)
-                self.assertIn('Turbo: Official Qwen-Image-2.1 (8-Step)', options)
+                self.assertNotIn('Turbo: Official Qwen-Image-2.1 (8-Step)', options)
+                self.assertNotIn('Turbo: LightX2V Lightning v2-RL (4-Step)', options)
+                self.assertNotIn('Anything2Real (Google Drive)', options)
+
+    def test_sarvam_tez_2step_preset_and_shift_terminal(self):
+        import io
+        from contextlib import redirect_stdout
+        u = self.utils
+        reg = u.PRESET_LORA_REGISTRY[u.SARVAM_TEZ_2STEP_LORA_FILE]
+        self.assertEqual(
+            reg['url'],
+            'https://huggingface.co/sarvamaigc/Qwen-Image-2.1-Sarvam-Tez/resolve/main/Qwen-Image-2.1-sarvam-tez-2step-lora-r256.safetensors',
+        )
+        self.assertTrue(reg['model_only'])
+        self.assertFalse(reg['use_kv_cache'])
+        self.assertEqual(reg['shift_terminal'], 0.02)
+        self.assertEqual(u.resolve_lora_selection('Turbo: Sarvam-Tez v1.1 (2-Step · T2I)'), u.SARVAM_TEZ_2STEP_LORA_FILE)
+
+        active = u.collect_active_loras([('Turbo: Sarvam-Tez v1.1 (2-Step · T2I)', '', -1)])
+        self.assertEqual(active[0]['strength_model'], 1.0)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            steps, cfg, sampler, accel = u.optimize_sampling_for_active_loras(active, 20, 2.5, 'er_sde', auto_optimize=True)
+        self.assertEqual((steps, cfg, sampler), (2, 1.0, 'euler'))
+        self.assertEqual(accel['mode'], 'sarvam_tez_2step')
+        self.assertTrue(accel['bypass_kv_cache'])
+        self.assertIn("overrides sampler 'er_sde' -> 'euler'", buf.getvalue())
+        self.assertIn('overrides CFG 2.5 -> 1.0', buf.getvalue())
+        self.assertEqual(u.format_active_loras_badge(active), '1 Active (⚡ Sarvam-Tez 2-Step)')
+        self.assertTrue(any('text-to-image only' in w for w in u.check_lora_compatibility_warnings(active)))
+
+        wf = {
+            'unet_loader': {'inputs': {}, 'class_type': 'UNETLoader'},
+            'qwen_cache': {'inputs': {'device': 'auto', 'dtype': 'int8', 'model': ['unet_loader', 0]}, 'class_type': 'QwenImage21Cache'},
+            'text_encode_edit': {'inputs': {'images.image_1': ['load_input_image', 0], 'negative_prompt': 'bad'}, 'class_type': 'TextEncodeQwenImage21'},
+            'ksampler': {'inputs': {'seed': 7, 'steps': 2, 'positive': ['text_encode_edit', 0], 'latent_image': ['text_encode_edit', 2], 'model': ['qwen_cache', 0]}, 'class_type': 'KSampler'},
+        }
+        m, c = u.build_lora_chain(wf, active, ['unet_loader', 0], ['clip_loader', 0], check_disk=False)
+        wf['qwen_cache']['inputs']['model'] = m
+        self.assertEqual(c, ['clip_loader', 0])
+        self.assertEqual(wf['lora_loader_1']['class_type'], 'LoraLoaderModelOnly')
+        u.apply_acceleration_to_workflow(wf, active, steps=steps, cfg=cfg, sampler_name=sampler)
+        # Sarvam-Tez requires KV cache off and shift_terminal=0.02
+        self.assertNotIn('qwen_cache', wf)
+        self.assertEqual(wf['turbo_sigmas']['inputs']['nodes'], '1.0, 0.5')
+        self.assertEqual(wf['turbo_sigmas']['inputs']['shift_terminal'], 0.02)
+
+        # Verify exact midpoint match with sarvam_tez.py (0.623013 @ 512x512, 0.656666 @ 1024x1024)
+        fake_torch = types.ModuleType('torch')
+        fake_torch.float32 = 'float32'
+        fake_torch.Tensor = list
+        fake_torch.tensor = lambda data, **kwargs: list(data)
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(u, 'get_engine_dir', return_value=tmp), \
+             mock.patch.object(u.urllib.request, 'urlopen', side_effect=OSError('offline')), \
+             mock.patch.dict(sys.modules, {'torch': fake_torch}):
+            u.ensure_custom_nodes_installed()
+            node_file = Path(tmp) / 'custom_nodes' / 'qwen_turbo_nodes.py'
+            mod = types.ModuleType('qwen_turbo_nodes')
+            exec(compile(node_file.read_text(encoding='utf-8'), str(node_file), 'exec'), mod.__dict__)
+            class Lat512: shape = (1, 64, 32, 32)
+            class Lat1024: shape = (1, 64, 64, 64)
+            s512, = mod.QwenTurboSigmas().get_sigmas({'samples': Lat512()}, nodes='1.0, 0.5', base_shift=0.5, max_shift=0.9, shift_terminal=0.02)
+            s1024, = mod.QwenTurboSigmas().get_sigmas({'samples': Lat1024()}, nodes='1.0, 0.5', base_shift=0.5, max_shift=0.9, shift_terminal=0.02)
+            self.assertAlmostEqual(s512[1], 0.623013, places=5)
+            self.assertAlmostEqual(s1024[1], 0.656666, places=5)
+            self.assertEqual((s512[0], s512[2]), (1.0, 0.0))
+
+        # Mutual exclusion + Cell 2 checkbox + all 12 dropdowns
+        for other in (u.DMD2_2STEP_LORA_FILE, u.PRUNA_V02_6STEP_LORA_FILE):
+            with self.assertRaisesRegex(ValueError, 'multiple acceleration'):
+                u.collect_active_loras([(u.SARVAM_TEZ_2STEP_LORA_FILE, '', 1), (other, '', 1)])
+        c2 = next(source(c) for c in self.nb['cells'] if source(c).startswith('# @title 2.'))
+        self.assertIn('download_sarvam_tez_2step = False', c2)
+        for cell in [c for c in self.nb['cells'] if source(c).startswith(('# @title 5.', '# @title 6.', '# @title 6B.'))]:
+            src = source(cell)
+            for slot in ('primary', 'secondary', 'tertiary', 'quaternary'):
+                row = next(line for line in src.splitlines() if line.startswith(slot + '_lora = '))
+                options = json.loads(row.split('# @param ', 1)[1])
+                self.assertIn('Turbo: Sarvam-Tez v1.1 (2-Step · T2I)', options)
 
 
 if __name__ == '__main__':
