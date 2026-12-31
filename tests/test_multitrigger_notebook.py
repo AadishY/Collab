@@ -106,9 +106,22 @@ class MultiTriggerTrainerTests(unittest.TestCase):
 
         ns2 = load_cell_funcs(
             cell2,
-            {"detect_platform", "resolve_bucket_id", "_expand_requirements_file"},
-            {"os": os, "sys": sys, "Path": Path, "Optional": __import__("typing").Optional, "List": list},
+            {"detect_platform", "resolve_bucket_id", "_expand_requirements_file", "_coerce_secret_str", "_load_hf_token"},
+            {"os": os, "sys": sys, "Path": Path, "Optional": __import__("typing").Optional, "List": list, "Any": object, "getpass": mock.Mock()},
         )
+        # Ensure getpass returning a dict (Colab frontend quirk) never crashes with AttributeError
+        self.assertEqual(ns2["_coerce_secret_str"]("  hf_abc  "), "hf_abc")
+        self.assertEqual(ns2["_coerce_secret_str"](b"hf_bytes\n"), "hf_bytes")
+        self.assertEqual(ns2["_coerce_secret_str"]({"value": " hf_wrapped "}), "hf_wrapped")
+        self.assertEqual(ns2["_coerce_secret_str"]({"error": "cancelled"}), "")
+        self.assertEqual(ns2["_coerce_secret_str"](None), "")
+        ns2["getpass"].getpass.return_value = {}
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(ns2["_load_hf_token"]("local"), "")
+            self.assertEqual(ns2["_load_hf_token"]("local", " hf_manual_123 "), "hf_manual_123")
+        ns2["getpass"].getpass.return_value = {"value": "hf_dict_tok"}
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(ns2["_load_hf_token"]("local"), "hf_dict_tok")
         self.assertEqual(ns2["resolve_bucket_id"]("my-bucket", "alice"), "alice/my-bucket")
         self.assertEqual(ns2["resolve_bucket_id"]("org/shared-bucket", "alice"), "org/shared-bucket")
         self.assertEqual(ns2["resolve_bucket_id"]("hf://buckets/org/shared-bucket/sub/dir/", "alice"), "org/shared-bucket")
@@ -166,13 +179,13 @@ class MultiTriggerTrainerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "requirements_base.txt").write_text(
-                "torch>=2.6\ntorchvision\ntransformers==5.5.3\nopencv-python\nsafetensors\n", encoding="utf-8"
+                "torch>=2.6\ntorchvision\ntransformers==5.5.3\nopencv-python\ntorchcodec==0.15.0\nmatplotlib==3.10.1\nsafetensors\n", encoding="utf-8"
             )
             (root / "requirements.txt").write_text(
                 "-r requirements_base.txt\nscipy==1.12.0\n", encoding="utf-8"
             )
             reqs = ns2["_expand_requirements_file"](root / "requirements.txt")
-        self.assertEqual(reqs, ["transformers==5.5.3", "safetensors", "scipy==1.12.0"])
+        self.assertEqual(reqs, ["transformers==5.5.3", "matplotlib", "safetensors"])
 
     def test_upload_manager_hf_bucket_kaggle_and_zip_safety(self):
         cell3 = self.code_cells[1]
@@ -226,9 +239,14 @@ class MultiTriggerTrainerTests(unittest.TestCase):
 
         ns = load_cell_funcs(
             cell4,
-            {"build_face_crop_box", "build_body_isolate_image"},
-            {"Image": Image, "Tuple": tuple, "Optional": __import__("typing").Optional},
+            {"build_face_crop_box", "build_body_isolate_image", "_sample_subset"},
+            {"Image": Image, "Tuple": tuple, "Optional": __import__("typing").Optional, "random": __import__("random")},
         )
+        # Ensure _sample_subset sorts dict items by 'path' without TypeError
+        dict_items = [{"path": Path(f"setA_{i:03d}.jpg"), "idx": i} for i in range(10)]
+        sampled = ns["_sample_subset"](dict_items, 0.5, seed=101)
+        self.assertEqual(len(sampled), 5)
+        self.assertEqual([str(x["path"]) for x in sampled], sorted(str(x["path"]) for x in sampled))
         box = ns["build_face_crop_box"]((400, 100, 200, 200), 1000, 1500)
         self.assertGreaterEqual(box[0], 0)
         self.assertGreaterEqual(box[1], 0)
@@ -284,12 +302,15 @@ class MultiTriggerTrainerTests(unittest.TestCase):
             if "ncat_0001.jpg" in names:
                 self.assertIn("ncat_0002_rep2.jpg", names)
 
-        # Verify sample-tailored face/body/sock/bindi omission + custom_n defaults to body
+        # Verify sample-tailored face/body/bindi omission + custom_n defaults to body shape ONLY (no socks)
         for req_tok in ("bindi", "face-framing tendrils", "gigantic thighs", "huge hips", "thigh-high socks", "ribbed knit socks", "varsity stripes", "stretch marks"):
             self.assertIn(req_tok, src5.lower())
         fn_words = extract_cell_string_assign(cell5, "FORBIDDEN_N_WORDS")
         fb_words = extract_cell_string_assign(cell5, "FORBIDDEN_BODY_WORDS")
-        self.assertEqual(fn_words, fb_words)
+        self.assertNotIn("sock", fn_words.lower())
+        self.assertNotIn("sock", extract_cell_string_assign(cell5, "CUSTOM_N_OMIT_RULES").lower())
+        self.assertIn("gigantic thighs", fn_words.lower())
+        self.assertIn("thigh-high socks", fb_words.lower())
         self.assertNotIn("replace this text", extract_cell_string_assign(cell5, "CUSTOM_N_OMIT_RULES").lower())
         body_terms = ns["parse_forbidden_terms"](fb_words)
         scrubbed_body = ns["scrub_forbidden_words"](
